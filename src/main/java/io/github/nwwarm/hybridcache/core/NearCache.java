@@ -1490,13 +1490,17 @@ public class NearCache implements HybridCache, InvalidationListener, Reconciler 
             Object key, String stringKey,
             Supplier<CompletableFuture<T>> valueLoader, Executor hop) {
         if (spec.lockWait().isZero()) {
-            return runAsyncLoaderAndWriteThrough(key, stringKey, valueLoader, hop, null);
+            return runAsyncLoaderAndWriteThrough(key, stringKey, valueLoader, hop, null, 0L);
         }
         RLock lock = redisson.getLock(CacheKeys.lockKey(cacheName, stringKey));
+        // Redisson identifies the lock owner by thread id. The release runs in
+        // a callback on another thread, so pass the same id to both calls.
+        long lockOwnerId = Thread.currentThread().getId();
         return lock.tryLockAsync(
                         spec.lockWait().toMillis(),
                         spec.lockLease().toMillis(),
-                        TimeUnit.MILLISECONDS)
+                        TimeUnit.MILLISECONDS,
+                        lockOwnerId)
                 .toCompletableFuture()
                 .handle((acquired, ex) -> {
                     if (ex != null) {
@@ -1512,21 +1516,21 @@ public class NearCache implements HybridCache, InvalidationListener, Reconciler 
                         return readFromL2Async(stringKey)
                                 .thenCompose(existing -> {
                                     if (existing != null) {
-                                        return releaseLockAsync(lock).thenApply(v -> existing);
+                                        return releaseLockAsync(lock, lockOwnerId).thenApply(v -> existing);
                                     }
                                     return runAsyncLoaderAndWriteThrough(
-                                            key, stringKey, valueLoader, hop, lock);
+                                            key, stringKey, valueLoader, hop, lock, lockOwnerId);
                                 });
                     }
                     return runAsyncLoaderAndWriteThrough(
-                            key, stringKey, valueLoader, hop, null);
+                            key, stringKey, valueLoader, hop, null, 0L);
                 });
     }
 
     private <T> CompletableFuture<Object> runAsyncLoaderAndWriteThrough(
             Object key, String stringKey,
             Supplier<CompletableFuture<T>> valueLoader, Executor hop,
-            @Nullable RLock lockToReleaseOnCompletion) {
+            @Nullable RLock lockToReleaseOnCompletion, long lockOwnerId) {
         return CompletableFuture.completedFuture((Void) null)
                 .thenComposeAsync(v -> asyncLoaderGate.run(key, () -> {
                     CompletableFuture<T> raw;
@@ -1544,14 +1548,14 @@ public class NearCache implements HybridCache, InvalidationListener, Reconciler 
                         writeToL2Async(stringKey, value).thenApply(ignored -> value))
                 .whenComplete((v, ex) -> {
                     if (lockToReleaseOnCompletion != null) {
-                        releaseLockAsync(lockToReleaseOnCompletion);
+                        releaseLockAsync(lockToReleaseOnCompletion, lockOwnerId);
                     }
                 });
     }
 
-    private CompletableFuture<Void> releaseLockAsync(RLock lock) {
+    private CompletableFuture<Void> releaseLockAsync(RLock lock, long lockOwnerId) {
         try {
-            return lock.unlockAsync().toCompletableFuture()
+            return lock.unlockAsync(lockOwnerId).toCompletableFuture()
                     .handle((v, ex) -> {
                         if (ex != null) {
                             log.warn("Async unlock failed cache='{}'", cacheName, ex);

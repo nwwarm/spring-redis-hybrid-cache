@@ -999,13 +999,17 @@ public class DistributedOnlyCache implements HybridCache, InvalidationListener, 
         if (spec.lockWait().isZero()) {
             // Lock disabled by configuration — go straight to the loader
             // hop. Local in-flight already protects per-JVM.
-            return runAsyncLoaderAndWriteThrough(key, stringKey, valueLoader, hop, null);
+            return runAsyncLoaderAndWriteThrough(key, stringKey, valueLoader, hop, null, 0L);
         }
         RLock lock = redisson.getLock(CacheKeys.lockKey(cacheName, stringKey));
+        // Redisson identifies the lock owner by thread id. The release runs in
+        // a callback on another thread, so pass the same id to both calls.
+        long lockOwnerId = Thread.currentThread().getId();
         return lock.tryLockAsync(
                         spec.lockWait().toMillis(),
                         spec.lockLease().toMillis(),
-                        TimeUnit.MILLISECONDS)
+                        TimeUnit.MILLISECONDS,
+                        lockOwnerId)
                 .toCompletableFuture()
                 .handle((acquired, ex) -> {
                     if (ex != null) {
@@ -1023,22 +1027,22 @@ public class DistributedOnlyCache implements HybridCache, InvalidationListener, 
                         return readFromRedisAsync(stringKey)
                                 .thenCompose(existing -> {
                                     if (existing != null) {
-                                        return releaseLockAsync(lock)
+                                        return releaseLockAsync(lock, lockOwnerId)
                                                 .thenApply(v -> existing);
                                     }
                                     return runAsyncLoaderAndWriteThrough(
-                                            key, stringKey, valueLoader, hop, lock);
+                                            key, stringKey, valueLoader, hop, lock, lockOwnerId);
                                 });
                     }
                     return runAsyncLoaderAndWriteThrough(
-                            key, stringKey, valueLoader, hop, null);
+                            key, stringKey, valueLoader, hop, null, 0L);
                 });
     }
 
     private <T> CompletableFuture<Object> runAsyncLoaderAndWriteThrough(
             Object key, String stringKey,
             Supplier<CompletableFuture<T>> valueLoader, Executor hop,
-            @Nullable RLock lockToReleaseOnCompletion) {
+            @Nullable RLock lockToReleaseOnCompletion, long lockOwnerId) {
         // The mandatory loader hop. thenComposeAsync(loader, hop) keeps
         // the loader off the Redisson Netty event loop (guardrail item 2).
         return CompletableFuture.completedFuture((Void) null)
@@ -1061,14 +1065,14 @@ public class DistributedOnlyCache implements HybridCache, InvalidationListener, 
                         writeToRedisAsync(stringKey, value).thenApply(ignored -> value))
                 .whenComplete((v, ex) -> {
                     if (lockToReleaseOnCompletion != null) {
-                        releaseLockAsync(lockToReleaseOnCompletion);
+                        releaseLockAsync(lockToReleaseOnCompletion, lockOwnerId);
                     }
                 });
     }
 
-    private CompletableFuture<Void> releaseLockAsync(RLock lock) {
+    private CompletableFuture<Void> releaseLockAsync(RLock lock, long lockOwnerId) {
         try {
-            return lock.unlockAsync().toCompletableFuture()
+            return lock.unlockAsync(lockOwnerId).toCompletableFuture()
                     .handle((v, ex) -> {
                         if (ex != null) {
                             log.warn("Failed to async-unlock cache='{}'", cacheName, ex);
